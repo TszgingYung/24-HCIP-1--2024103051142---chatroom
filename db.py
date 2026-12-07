@@ -91,8 +91,32 @@ def fetch_history(page, page_size=20):
         conn.close()
 
 
+MAX_RETRY = 5  # 归档失败最大重试次数，超过则打印告警（幂等键保证重投不重复）
+
+
+def _write_batch(batch):
+    """把一批消息写入 MySQL。成功返回 True，失败返回 False。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT IGNORE INTO messages
+                   (idempotency_key, nickname, content, sent_at)
+                   VALUES (%s, %s, %s, %s)""",
+                batch,
+            )
+        return True
+    except Exception as e:
+        print('归档失败:', e)
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
 def _archive_worker():
-    """后台线程：批量、幂等地把 Redis 消息落 MySQL。"""
+    """后台线程：批量、幂等地把 Redis 消息落 MySQL，失败按指数退避重试。"""
     while True:
         batch = []
         try:
@@ -103,21 +127,18 @@ def _archive_worker():
             pass
         if not batch:
             continue
-        conn = get_conn()
-        try:
-            with conn.cursor() as cur:
-                cur.executemany(
-                    """INSERT IGNORE INTO messages
-                       (idempotency_key, nickname, content, sent_at)
-                       VALUES (%s, %s, %s, %s)""",
-                    batch,
-                )
-        except Exception as e:
-            print('归档失败:', e)
-        finally:
-            conn.close()
-            for _ in batch:
-                archive_queue.task_done()
+
+        # 重试策略：失败后退避重投，最多 MAX_RETRY 次；幂等键去重，重投安全
+        attempt = 0
+        while not _write_batch(batch) and attempt < MAX_RETRY:
+            attempt += 1
+            backoff = min(2 ** attempt, 30)  # 2,4,8,16,30 秒
+            print(f'[归档重试] 第 {attempt}/{MAX_RETRY} 次，{backoff} 秒后重试...')
+            time.sleep(backoff)
+        if attempt >= MAX_RETRY:
+            print(f'[归档告警] {len(batch)} 条消息连续 {MAX_RETRY} 次归档失败，需人工介入')
+        for _ in batch:
+            archive_queue.task_done()
 
 
 def start_archiver():
