@@ -4,11 +4,13 @@ import redis
 import time
 import uuid
 import json
+import os
 from datetime import datetime, timedelta
 import db
 
 app = Flask(__name__)
-app.secret_key = 'your-secret-key-here'  # 请更改为安全的密钥
+# 会话签名密钥从环境变量读取（存在 .env，不提交到仓库），避免硬编码泄露
+app.secret_key = os.getenv('FLASK_SECRET_KEY', 'dev-only-secret-change-me')
 
 # 配置Redis
 app.config['SESSION_TYPE'] = 'redis'
@@ -16,6 +18,10 @@ app.config['SESSION_REDIS'] = redis.Redis(host='localhost', port=6379, db=0)
 app.config['SESSION_PERMANENT'] = True
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30) #30 分钟无操作需重新登录
 app.config['SESSION_COOKIE_NAME'] = 'chatroom_session'
+
+# 确保 .env 中的变量已加载（db 模块导入时已加载，这里重新读取密钥）
+db._load_env()
+app.secret_key = os.getenv('FLASK_SECRET_KEY', app.secret_key)
 
 Session(app)
 
