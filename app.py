@@ -29,6 +29,18 @@ NICKNAME_SET_KEY = 'chatroom:nicknames'
 USER_LAST_MESSAGE_KEY = 'chatroom:user_last_message:'
 ACTIVE_KEY = 'chatroom:active'
 
+# 限流脚本：把"判断重复 + 写入占位 + 设 120s 过期"合并为一条 Lua，在 Redis 内原子执行。
+# 满足 A2：判断加写入必须是单条命令，杜绝并发下"先读后写"的竞态。
+RATE_LIMIT_LUA = """
+local last = redis.call('GET', KEYS[1])
+if last == ARGV[1] then
+    return redis.call('TTL', KEYS[1])
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return 0
+"""
+rate_limit = redis_client.register_script(RATE_LIMIT_LUA)
+
 
 @app.route('/')
 def index():
@@ -92,9 +104,9 @@ def handle_messages():
         if len(content) > 500:
             return jsonify({'success': False, 'message': '消息不能超过500字'})
         last_key = USER_LAST_MESSAGE_KEY + nickname
-        last = redis_client.get(last_key)
-        if last and last.decode('utf-8') == content:
-            ttl = redis_client.ttl(last_key)
+        # 单条 Lua 原子完成"判重 + 占位 + 设 TTL"，返回 >0 表示重复并带剩余秒数
+        ttl = int(rate_limit(keys=[last_key], args=[content, 120]))
+        if ttl > 0:
             return jsonify({'success': False, 'message': f'两分钟内不能发送重复消息，请等待 {ttl} 秒'})
         sent_at = datetime.now()
         msg_id = str(uuid.uuid4())
@@ -108,8 +120,8 @@ def handle_messages():
         pipe = redis_client.pipeline()
         pipe.rpush(MESSAGES_KEY, msg)
         pipe.ltrim(MESSAGES_KEY, -200, -1)
-        pipe.setex(last_key, 120, content)
         pipe.execute()
+        # 占位已由上面的 Lua 脚本在限流判定时原子写入，此处不再重复 SETEX
         # 写后异步落库：幂等键 msg_id 在 Redis 消息体与 MySQL 唯一索引中共用
         db.archive_queue.put((
             msg_id, nickname, content,
