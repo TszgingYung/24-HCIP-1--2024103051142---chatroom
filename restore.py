@@ -24,8 +24,10 @@ def rebuild(wipe=False):
     try:
         with conn.cursor() as cur:
             # 1. 从账号表全量重建昵称集合（不过期）
+            # 以 MySQL 为权威：先清空再写入，避免残留 Redis 中不存在的昵称导致对账差异
             cur.execute('SELECT nickname FROM accounts WHERE status = 1')
             nicknames = [row[0] for row in cur.fetchall()]
+            r.delete(NICKNAME_SET_KEY)
             if nicknames:
                 r.sadd(NICKNAME_SET_KEY, *nicknames)
 
