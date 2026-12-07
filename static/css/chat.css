@@ -209,3 +209,14 @@
 }
 .btn-history:hover:not(:disabled) { background: #e9ecef; }
 .btn-history:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* 降级提示横幅 */
+.degraded-banner {
+    padding: 10px 16px;
+    background: #fff3cd;
+    color: #856404;
+    border: 1px solid #ffeeba;
+    border-radius: 4px;
+    margin: 10px 16px 0;
+    font-size: 14px;
+}

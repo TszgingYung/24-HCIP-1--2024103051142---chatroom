@@ -36,6 +36,16 @@ def get_conn():
     return pymysql.connect(**DB_CONFIG)
 
 
+def check_mysql():
+    """探测 MySQL 是否可用，用于降级判定（不缓存，实时反映服务状态）。"""
+    try:
+        conn = get_conn()
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
 def upsert_account(nickname):
     """账号落库：昵称唯一，重复则更新最近登录时间。"""
     conn = get_conn()

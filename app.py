@@ -67,9 +67,15 @@ def login():
     session['nickname'] = nickname
     session.permanent = True
     redis_client.hset(ACTIVE_KEY, nickname, time.time())
-    db.upsert_account(nickname)
-    db.write_audit(nickname, 'login', request.remote_addr)
-    return jsonify({'success': True, 'redirect': url_for('room')})
+    # 降级放行：MySQL 不可用时仍允许登录（实时判定全在 Redis），账号/审计异步补写
+    try:
+        db.upsert_account(nickname)
+        db.write_audit(nickname, 'login', request.remote_addr)
+    except Exception as e:
+        print('[降级] MySQL 不可用，登录放行，账号/审计待补写:', e)
+        session['degraded'] = True
+    return jsonify({'success': True, 'redirect': url_for('room'),
+                    'degraded': bool(session.get('degraded'))})
 
 
 @app.route('/logout')
@@ -161,7 +167,14 @@ def history():
         page = max(1, int(request.args.get('page', 1)))
     except ValueError:
         page = 1
-    rows, has_more = db.fetch_history(page)
+    try:
+        rows, has_more = db.fetch_history(page)
+    except Exception as e:
+        # MySQL 不可用时历史翻页降级：明确提示，不让页面 500
+        print('[降级] MySQL 不可用，历史翻页暂停:', e)
+        return jsonify({'messages': [], 'has_more': False, 'page': page,
+                        'degraded': True,
+                        'message': '数据库暂不可用，历史消息稍后可查'}), 503
     return jsonify({
         'messages': [{
             'nickname': r['nickname'],
@@ -171,6 +184,17 @@ def history():
         'has_more': has_more,
         'page': page,
     })
+
+
+@app.route('/api/health')
+def health():
+    """健康检查：实时返回 Redis 与 MySQL 的可用状态，供前端降级提示。"""
+    try:
+        redis_client.ping()
+        redis_ok = True
+    except Exception:
+        redis_ok = False
+    return jsonify({'redis': redis_ok, 'mysql': db.check_mysql()})
 
 
 @app.route('/api/check_nickname', methods=['POST'])

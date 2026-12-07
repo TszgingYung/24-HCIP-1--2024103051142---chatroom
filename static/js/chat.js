@@ -264,6 +264,19 @@ document.addEventListener('DOMContentLoaded', function() {
         origLoadMessages();
     };
 
+    // 降级检测：MySQL 不可用时显示提示横幅（每轮刷新时顺带检查）
+    function checkDegraded() {
+        fetch('/api/health')
+            .then(r => r.json())
+            .then(d => {
+                const banner = document.getElementById('degradedBanner');
+                if (banner) banner.style.display = (d.mysql === false) ? 'block' : 'none';
+            })
+            .catch(() => {});
+    }
+    checkDegraded();
+    setInterval(checkDegraded, 3000);
+
     // 初始化应用
     init();
 });
