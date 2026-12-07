@@ -1,0 +1,30 @@
+查看Redis数据的命令
+    # # 查看所有聊天室相关的键
+    # redis - cli
+    # keys
+    # "chatroom:*"
+    #
+    # # 查看在线用户
+    # redis - cli
+    # hgetall
+    # "chatroom:online_users"
+    #
+    # # 查看消息数量
+    # redis - cli
+    # llen
+    # "chatroom:messages"
+    #
+    # # 查看最新10条消息
+    # redis - cli
+    # lrange
+    # "chatroom:messages" - 10 - 1
+    #
+    # # 查看所有已用昵称
+    # redis - cli
+    # smembers
+    # "chatroom:nicknames"
+    #
+    # # 查看活跃会话
+    # redis - cli
+    # keys
+    # "session:*"

@@ -1,0 +1,17 @@
+# 虚拟环境
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# 敏感信息与日志
+.env
+*.log
+
+# Redis 持久化文件
+*.rdb
+*.aof
+
+# 导出的数据文件
+*.sql.bak
+*.csv

@@ -1,0 +1,190 @@
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+from flask_session import Session
+import redis
+import time
+import uuid
+import json
+from datetime import datetime, timedelta
+import db
+
+app = Flask(__name__)
+app.secret_key = 'your-secret-key-here'  # 请更改为安全的密钥
+
+# 配置Redis
+app.config['SESSION_TYPE'] = 'redis'
+app.config['SESSION_REDIS'] = redis.Redis(host='localhost', port=6379, db=0)
+app.config['SESSION_PERMANENT'] = True
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30) #30 分钟无操作需重新登录
+app.config['SESSION_COOKIE_NAME'] = 'chatroom_session'
+
+Session(app)
+
+# 连接到Redis
+redis_client = redis.Redis(host='localhost', port=6379, db=0)
+
+# 键名常量
+ONLINE_USERS_KEY = 'chatroom:online_users'
+MESSAGES_KEY = 'chatroom:messages'
+NICKNAME_SET_KEY = 'chatroom:nicknames'
+USER_LAST_MESSAGE_KEY = 'chatroom:user_last_message:'
+ACTIVE_KEY = 'chatroom:active'
+
+
+@app.route('/')
+def index():
+    """重定向到登录页面"""
+    return redirect(url_for('login'))
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    """登录页面"""
+    if request.method == 'GET':
+        return render_template('login.html')
+    nickname = (request.form.get('nickname') or '').strip()
+    if not (1 <= len(nickname) <= 32):
+        return jsonify({'success': False, 'message': '昵称需为 1-32 个字符'})
+    if not redis_client.sadd(NICKNAME_SET_KEY, nickname):
+        return jsonify({'success': False, 'message': '昵称已被占用'})
+    session['nickname'] = nickname
+    session.permanent = True
+    redis_client.hset(ACTIVE_KEY, nickname, time.time())
+    db.upsert_account(nickname)
+    db.write_audit(nickname, 'login', request.remote_addr)
+    return jsonify({'success': True, 'redirect': url_for('room')})
+
+
+@app.route('/logout')
+def logout():
+    """注销用户"""
+    nickname = session.pop('nickname', None)
+    if nickname:
+        redis_client.srem(ONLINE_USERS_KEY, nickname)
+        redis_client.hdel(ACTIVE_KEY, nickname)
+        db.write_audit(nickname, 'logout', request.remote_addr)
+    session.clear()
+    return redirect(url_for('login'))
+
+
+@app.route('/room')
+def room():
+    """聊天室页面"""
+    nickname = session.get('nickname')
+    if not nickname:
+        return redirect(url_for('login'))
+    redis_client.sadd(ONLINE_USERS_KEY, nickname)
+    redis_client.hset(ACTIVE_KEY, nickname, time.time())
+    return render_template('room.html', nickname=nickname)
+
+
+@app.route('/api/messages', methods=['GET', 'POST'])
+def handle_messages():
+    """处理消息的API"""
+    nickname = session.get('nickname')
+    if not nickname:
+        return jsonify({'error': '未登录'}), 401
+
+    if request.method == 'POST':
+        data = request.get_json()
+        content = (data.get('message') or '').strip()
+        if not content:
+            return jsonify({'success': False, 'message': '消息不能为空'})
+        if len(content) > 500:
+            return jsonify({'success': False, 'message': '消息不能超过500字'})
+        last_key = USER_LAST_MESSAGE_KEY + nickname
+        last = redis_client.get(last_key)
+        if last and last.decode('utf-8') == content:
+            ttl = redis_client.ttl(last_key)
+            return jsonify({'success': False, 'message': f'两分钟内不能发送重复消息，请等待 {ttl} 秒'})
+        sent_at = datetime.now()
+        msg_id = str(uuid.uuid4())
+        msg = json.dumps({
+            'id': msg_id,
+            'nickname': nickname,
+            'message': content,
+            'time': sent_at.strftime('%H:%M:%S'),
+            'sent_at': sent_at.strftime('%Y-%m-%d %H:%M:%S.%f'),
+        }, ensure_ascii=False)
+        pipe = redis_client.pipeline()
+        pipe.rpush(MESSAGES_KEY, msg)
+        pipe.ltrim(MESSAGES_KEY, -200, -1)
+        pipe.setex(last_key, 120, content)
+        pipe.execute()
+        # 写后异步落库：幂等键 msg_id 在 Redis 消息体与 MySQL 唯一索引中共用
+        db.archive_queue.put((
+            msg_id, nickname, content,
+            sent_at.strftime('%Y-%m-%d %H:%M:%S.%f'),
+        ))
+        return jsonify({'success': True})
+
+    clear_offline()
+    raw = redis_client.lrange(MESSAGES_KEY, -20, -1)
+    messages = [json.loads(m.decode('utf-8')) for m in raw]
+    online = [u.decode('utf-8') for u in redis_client.smembers(ONLINE_USERS_KEY)]
+    return jsonify({'messages': messages, 'online_users': online})
+
+
+def clear_offline():
+    """清理10分钟无活动的在线用户"""
+    now = time.time()
+    for u in redis_client.smembers(ONLINE_USERS_KEY):
+        name = u.decode('utf-8')
+        last = redis_client.hget(ACTIVE_KEY, name)
+        if not last or now - float(last) > 600:
+            redis_client.srem(ONLINE_USERS_KEY, name)
+
+
+@app.route('/api/history')
+def history():
+    """历史翻页：只查 MySQL，不走缓存。"""
+    if not session.get('nickname'):
+        return jsonify({'error': '未登录'}), 401
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+    except ValueError:
+        page = 1
+    rows, has_more = db.fetch_history(page)
+    return jsonify({
+        'messages': [{
+            'nickname': r['nickname'],
+            'message': r['content'],
+            'time': r['sent_at'].strftime('%H:%M:%S'),
+        } for r in rows],
+        'has_more': has_more,
+        'page': page,
+    })
+
+
+@app.route('/api/check_nickname', methods=['POST'])
+def check_nickname():
+    """检查昵称是否可用"""
+    data = request.get_json()
+    nickname = (data.get('nickname') or '').strip()
+    if not (1 <= len(nickname) <= 32):
+        return jsonify({'available': False, 'message': '昵称需为 1-32 个字符'})
+    if redis_client.sismember(NICKNAME_SET_KEY, nickname):
+        return jsonify({'available': False, 'message': '昵称已被占用'})
+    return jsonify({'available': True})
+
+
+@app.route('/api/keep_alive', methods=['POST'])
+def keep_alive():
+    """保持用户活跃状态"""
+    nickname = session.get('nickname')
+    if nickname:
+        redis_client.sadd(ONLINE_USERS_KEY, nickname)
+        redis_client.hset(ACTIVE_KEY, nickname, time.time())
+    return jsonify({'success': True})
+
+
+if __name__ == '__main__':
+    db.start_archiver()
+    # 初始化Redis数据结构
+    try:
+        # 测试Redis连接
+        redis_client.ping()
+        print("Redis连接成功")
+    except redis.ConnectionError:
+        print("警告: 无法连接到Redis，请确保Redis服务器正在运行")
+
+    app.run(debug=True, port=5000)
